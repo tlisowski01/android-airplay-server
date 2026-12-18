@@ -17,6 +17,7 @@ jobs:
       - name: Checkout v0.0.36
         uses: actions/checkout@v4
         with:
+          repository: jqssun/android-airplay-server
           ref: v0.0.36
           path: src
           submodules: recursive
