@@ -1,0 +1,85 @@
+diff --git a/app/src/main/kotlin/io/github/jqssun/airplay/Prefs.kt b/app/src/main/kotlin/io/github/jqssun/airplay/Prefs.kt
+index dfa7492..597b2ec 100644
+--- a/app/src/main/kotlin/io/github/jqssun/airplay/Prefs.kt
++++ b/app/src/main/kotlin/io/github/jqssun/airplay/Prefs.kt
+@@ -114,4 +114,6 @@ object Prefs {
+     val ADVERTISE_AUDIO = bool("advertise_audio", true, restart = true)
+     val LAUNCH_ON_CONNECT = bool("launch_on_connect", true)
+     val USB_ONLY = bool("usb_only", false, restart = true)
++    // Answer mDNS ourselves (IPv4 only) instead of Android's NsdManager, see UsbMdnsAdvertiser
++    val OWN_MDNS = bool("own_mdns", true, restart = true)
+ }
+diff --git a/app/src/main/kotlin/io/github/jqssun/airplay/discovery/UsbMdnsAdvertiser.kt b/app/src/main/kotlin/io/github/jqssun/airplay/discovery/UsbMdnsAdvertiser.kt
+index debc88b..ba09e09 100644
+--- a/app/src/main/kotlin/io/github/jqssun/airplay/discovery/UsbMdnsAdvertiser.kt
++++ b/app/src/main/kotlin/io/github/jqssun/airplay/discovery/UsbMdnsAdvertiser.kt
+@@ -25,6 +25,7 @@ import kotlin.random.Random
+  */
+ class UsbMdnsAdvertiser(
+     private val services: List<MdnsService>,
++    private val lan: Boolean = false,
+     private val onLink: (iface: String?, addr: Inet4Address?) -> Unit,
+ ) {
+     private class Link(val name: String, val addr: Inet4Address, val mask: Int, val socket: MulticastSocket) {
+@@ -41,7 +42,7 @@ class UsbMdnsAdvertiser(
+     private val running get() = stopped.count > 0
+     private var thread: Thread? = null
+     private val main = Handler(Looper.getMainLooper())
+-    private val host = listOf("airplay-usb-%06x".format(Random.nextInt(0x1000000)), "local")
++    private val host = listOf((if (lan) "airplay-%06x" else "airplay-usb-%06x").format(Random.nextInt(0x1000000)), "local")
+ 
+     private var link: Link? = null
+     private var state = State.CHECKING
+@@ -52,7 +53,7 @@ class UsbMdnsAdvertiser(
+     private var nextAnnounce = 0L
+ 
+     fun start() {
+-        thread = Thread(::_loop, "usb-mdns").apply { isDaemon = true; start() }
++        thread = Thread(::_loop, if (lan) "lan-mdns" else "usb-mdns").apply { isDaemon = true; start() }
+     }
+ 
+     fun stop() {
+@@ -96,7 +97,7 @@ class UsbMdnsAdvertiser(
+     }
+ 
+     private fun _scan(now: Long) {
+-        val found = try { _findUsb() } catch (_: SocketException) { return }
++        val found = try { _find() } catch (_: SocketException) { return }
+         val prev = link
+         if (found?.first?.name == prev?.name && found?.second?.address == prev?.addr) return
+         prev?.let(::_close)
+@@ -108,8 +109,9 @@ class UsbMdnsAdvertiser(
+ 
+     private fun _report(l: Link?) = main.post { if (running) onLink(l?.name, l?.addr) }
+ 
+-    private fun _findUsb() = NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+-        .filter { USB_IFACE.matches(it.name) && it.isUp }
++    private fun _find() = NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
++        .filter { (if (lan) LAN_IFACE else USB_IFACE).matches(it.name) && it.isUp && !it.isLoopback }
++        .sortedBy { if (it.name.startsWith("eth")) 0 else 1 }
+         .firstNotNullOfOrNull { ni -> ni.interfaceAddresses.firstOrNull { it.address is Inet4Address }?.let { ni to it } }
+ 
+     private fun _open(ni: NetworkInterface, ia: InterfaceAddress): Link? {
+@@ -340,6 +342,7 @@ class UsbMdnsAdvertiser(
+     companion object {
+         private const val TAG = "UsbMdnsAdvertiser"
+         private val USB_IFACE = Regex("(usb|rndis|ncm)\\d+")
++        private val LAN_IFACE = Regex("(eth|wlan)\\d+")
+         private const val MDNS_PORT = 5353
+         private val GROUP = InetSocketAddress(InetAddress.getByName("224.0.0.251"), MDNS_PORT)
+         private const val SCAN_MS = 2000L
+diff --git a/app/src/main/kotlin/io/github/jqssun/airplay/service/AirPlayService.kt b/app/src/main/kotlin/io/github/jqssun/airplay/service/AirPlayService.kt
+index 974c5c2..7834c7c 100644
+--- a/app/src/main/kotlin/io/github/jqssun/airplay/service/AirPlayService.kt
++++ b/app/src/main/kotlin/io/github/jqssun/airplay/service/AirPlayService.kt
+@@ -455,6 +455,10 @@ class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener {
+             usbAdvertiser = UsbMdnsAdvertiser(services) { iface, addr ->
+                 log(if (iface == null) "USB link down" else "USB link up on $iface (${addr?.hostAddress})")
+             }.apply { start() }
++        } else if (prefs[Prefs.OWN_MDNS]) {
++            usbAdvertiser = UsbMdnsAdvertiser(services, lan = true) { iface, addr ->
++                log(if (iface == null) "Network link down" else "Advertising on $iface (${addr?.hostAddress})")
++            }.apply { start() }
+         } else {
+             nsdManager?.register(services)
+         }
